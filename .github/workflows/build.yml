@@ -1,0 +1,82 @@
+# Biên dịch một project Xcode lấy từ repo riêng tư, rồi gửi kết quả về lại repo đó.
+#
+# Repo này PUBLIC: ai cũng xem được log và artifact của nó. Vì vậy:
+#   - không upload artifact, không in nội dung hay log biên dịch ra màn hình;
+#   - project và kết quả chỉ nằm trong release của repo riêng tư;
+#   - chỉ chạy bằng tay (workflow_dispatch), nên người lạ không kích hoạt được và không đọc được secret.
+# Secret cần có: KHO_TOKEN = fine-grained token, chỉ cho repo riêng tư, quyền Contents: Read and write.
+name: build
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: build
+env:
+  KHO: ${{ github.repository_owner }}/valheim-ios
+  VAO: xcode-latest
+  RA: app-latest
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Kiểm tra token
+        env:
+          GH_TOKEN: ${{ secrets.KHO_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::Chưa có secret KHO_TOKEN"; exit 1; }
+          gh release view "$VAO" -R "$KHO" --json tagName -q .tagName >/dev/null || { echo "::error::Token không đọc được repo riêng tư"; exit 1; }
+
+      - name: Tải project
+        env:
+          GH_TOKEN: ${{ secrets.KHO_TOKEN }}
+        run: |
+          gh release download "$VAO" -R "$KHO" -p 'xcode_nodata.zip*' -D dl
+          cd dl
+          # File > 2 GB được chia thành nhiều phần (.001, .002...): ghép lại.
+          if ls xcode_nodata.zip.0* >/dev/null 2>&1; then cat xcode_nodata.zip.0* > xcode_nodata.zip; fi
+          ditto -x -k xcode_nodata.zip ../xc
+          # Zip tạo trên Windows làm mất quyền thực thi: trả lại cho mọi file Mach-O và script.
+          cd ../xc
+          find . -type f \( -name '*.sh' -o -path '*IL2CPP/build/deploy_*' \) -print0 |
+            while IFS= read -r -d '' f; do
+              case "$(file -b "$f")" in *Mach-O*|*script*) chmod +x "$f";; esac
+            done
+
+      - name: Chọn Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"
+          xcodebuild -version
+
+      - name: Biên dịch (không ký)
+        working-directory: xc
+        run: |
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath ../dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            build > ../xcodebuild.log 2>&1 || true
+          echo "Số dòng lỗi: $(grep -c 'error:' ../xcodebuild.log || true)"
+          # Thư mục .app có thể tồn tại dù link lỗi: phải có đủ 2 file chạy và dòng BUILD SUCCEEDED.
+          grep -q 'BUILD SUCCEEDED' ../xcodebuild.log || { echo "::error::Biên dịch lỗi, xem xcodebuild.log trong repo riêng tư"; exit 1; }
+          cd ../dd/Build/Products/Release-iphoneos
+          test -f Valheim.app/Valheim
+          test -f Valheim.app/Frameworks/UnityFramework.framework/UnityFramework
+          rm -rf Valheim.app/Data
+          mkdir "$GITHUB_WORKSPACE/out"
+          ditto -c -k --keepParent Valheim.app "$GITHUB_WORKSPACE/out/Valheim-app-nodata.zip"
+
+      - name: Gửi kết quả về repo riêng tư
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.KHO_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || exit 0
+          gh release view "$RA" -R "$KHO" --json tagName >/dev/null 2>&1 ||
+            gh release create "$RA" -R "$KHO" --title "Kết quả build mới nhất" --notes "Do repo build tự gửi về." >/dev/null
+          echo "$GITHUB_RUN_ID" > run.txt
+          for f in xcodebuild.log out/Valheim-app-nodata.zip run.txt; do
+            [ -f "$f" ] && gh release upload "$RA" "$f" -R "$KHO" --clobber
+          done
+          echo "Đã gửi"
